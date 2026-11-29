@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "mtx.agents",
+  "name": "Agents Compact",
+  "version": "1.0.0",
+  "author": "mtx",
+  "license": "MIT",
+  "description": "Compact AI subscription limits (Antigravity Gemini + 3P, Codex, OpenCode, Claude)",
+  "kinds": ["bar-widget"],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Agents Compact",
+    "description": "Compact rate-limit bars for active AI subscriptions",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

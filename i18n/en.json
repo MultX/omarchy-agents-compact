@@ -1,0 +1,17 @@
+{
+  "title": "AI Subscriptions",
+  "refresh": "Refresh",
+  "refreshing": "Updating…",
+  "empty": "No active subscriptions",
+  "error": "Failed to refresh",
+  "waitingAuth": "Waiting for auth",
+  "min": "%1m",
+  "hour": "%1h",
+  "hourMin": "%1h %2m",
+  "day": "%1d",
+  "dayHour": "%1d %2h",
+  "resets": {
+    "one": "%1 reset",
+    "other": "%1 resets"
+  }
+}
