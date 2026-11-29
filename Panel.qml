@@ -18,7 +18,7 @@ Panel {
   readonly property string panelFont: bar ? bar.fontFamily : Commons.Style.font.family
 
   property var providers: []
-  property string updatedAt: ""
+  property double updatedAtMs: 0
   property bool loading: false
   property bool loadError: false
   property double nowMs: Date.now()
@@ -42,10 +42,9 @@ Panel {
     fetchProcess.running = true
   }
 
-  function formatReset(iso) {
-    if (!iso) return ""
-    const target = Date.parse(iso)
-    if (!isFinite(target)) return ""
+  function formatReset(ms) {
+    const target = Number(ms)
+    if (!isFinite(target) || target <= 0) return ""
     const diffMin = Math.max(0, Math.round((target - root.nowMs) / 60000))
     if (diffMin < 60) {
       return strings.t("min").arg(Commons.I18n.formatNumber(diffMin, 0)) + " (" + formatClock(target) + ")"
@@ -71,10 +70,9 @@ Panel {
     return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0")
   }
 
-  function formatUpdated(iso) {
-    if (!iso) return ""
-    const ms = Date.parse(iso)
-    return isFinite(ms) ? formatClock(ms) : ""
+  function formatUpdated(ms) {
+    const t = Number(ms)
+    return isFinite(t) && t > 0 ? formatClock(t) : ""
   }
 
   function tierMeta(item) {
@@ -95,7 +93,7 @@ Panel {
           const data = JSON.parse(text)
           if (data && Array.isArray(data.providers)) {
             root.providers = data.providers
-            root.updatedAt = String(data.updatedAt || "")
+            root.updatedAtMs = Number(data.updatedAtMs) || Date.now()
             root.loadError = false
           } else {
             root.loadError = true
@@ -191,7 +189,7 @@ Panel {
             anchors.rightMargin: Commons.Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
             textFormat: Text.PlainText
-            text: root.loading ? strings.t("refreshing") : root.formatUpdated(root.updatedAt)
+            text: root.loading ? strings.t("refreshing") : root.formatUpdated(root.updatedAtMs)
             color: root.dim
             font.family: root.panelFont
             font.pixelSize: Commons.Style.font.caption
@@ -203,7 +201,7 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             width: Commons.Style.space(24)
             height: Commons.Style.space(24)
-            radius: Commons.Style.radius(6)
+            radius: Commons.Style.space(6)
             color: refreshArea.containsMouse ? root.track : "transparent"
 
             Text {
@@ -306,7 +304,7 @@ Panel {
                 spacing: Commons.Style.space(2)
 
                 readonly property real pct: Math.max(0, Math.min(1, Number(modelData.percent) || 0))
-                readonly property string resetText: root.formatReset(String(modelData.resetsAt || ""))
+                readonly property string resetText: root.formatReset(modelData.resetsAtMs)
 
                 Item {
                   width: parent.width
@@ -335,7 +333,7 @@ Panel {
                 Rectangle {
                   width: parent.width
                   height: Commons.Style.space(4)
-                  radius: Commons.Style.radius(2)
+                  radius: Commons.Style.space(2)
                   color: root.track
 
                   Rectangle {

@@ -51,9 +51,21 @@ def parse_iso(value: Any) -> str:
     parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
       parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc).isoformat()
+    return parsed.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
   except ValueError:
     return ""
+
+
+def iso_to_ms(iso: str) -> int:
+  if not iso:
+    return 0
+  try:
+    parsed = dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+      parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return int(parsed.timestamp() * 1000)
+  except ValueError:
+    return 0
 
 
 def read_json_file(path: Path, max_bytes: int = 262_144) -> dict[str, Any]:
@@ -358,8 +370,15 @@ def main() -> int:
     if entry is not None:
       providers.append(entry)
 
-  now = dt.datetime.now(dt.timezone.utc).isoformat()
-  print(json.dumps({"updatedAt": now, "providers": providers}, ensure_ascii=False))
+  for prov in providers:
+    for lim in prov.get("limits") or []:
+      lim["resetsAtMs"] = iso_to_ms(str(lim.get("resetsAt") or ""))
+  now_dt = dt.datetime.now(dt.timezone.utc)
+  print(json.dumps({
+    "updatedAt": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "updatedAtMs": int(now_dt.timestamp() * 1000),
+    "providers": providers,
+  }, ensure_ascii=False))
   return 0
 
 
