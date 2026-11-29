@@ -13,5 +13,13 @@
   "resets": {
     "one": "%1 reset",
     "other": "%1 resets"
-  }
+  },
+  "expiresIn": "expires %1",
+  "useReset": "Reset",
+  "confirmReset": "Confirm?",
+  "resetting": "…",
+  "resetDone": "Limit reset",
+  "resetNothing": "Nothing to reset",
+  "resetNone": "No credits left",
+  "resetFailed": "Reset failed"
 }

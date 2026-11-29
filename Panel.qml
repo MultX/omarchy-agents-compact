@@ -23,6 +23,10 @@ Panel {
   property bool loadError: false
   property double nowMs: Date.now()
 
+  property bool codexResetArmed: false
+  property bool codexResetBusy: false
+  property string codexResetNotice: ""
+
   Commons.Translations {
     id: strings
     directory: Qt.resolvedUrl("i18n")
@@ -42,26 +46,49 @@ Panel {
     fetchProcess.running = true
   }
 
-  function formatReset(ms) {
+  function triggerCodexReset() {
+    if (root.codexResetBusy) return
+    if (!root.codexResetArmed) {
+      root.codexResetArmed = true
+      root.codexResetNotice = ""
+      armResetTimer.restart()
+      return
+    }
+    armResetTimer.stop()
+    root.codexResetArmed = false
+    root.codexResetBusy = true
+    root.codexResetNotice = ""
+    resetProcess.command = ["/usr/bin/python3", "-IB", helperPath(), "--consume-codex-reset"]
+    resetProcess.running = true
+  }
+
+  function formatDuration(ms) {
     const target = Number(ms)
     if (!isFinite(target) || target <= 0) return ""
     const diffMin = Math.max(0, Math.round((target - root.nowMs) / 60000))
     if (diffMin < 60) {
-      return strings.t("min").arg(Commons.I18n.formatNumber(diffMin, 0)) + " (" + formatClock(target) + ")"
+      return strings.t("min").arg(Commons.I18n.formatNumber(diffMin, 0))
     }
     const hours = Math.floor(diffMin / 60)
     const mins = diffMin % 60
     if (hours < 24) {
-      const dur = mins > 0
+      return mins > 0
         ? strings.t("hourMin").arg(Commons.I18n.formatNumber(hours, 0)).arg(Commons.I18n.formatNumber(mins, 0))
         : strings.t("hour").arg(Commons.I18n.formatNumber(hours, 0))
-      return dur + " (" + formatClock(target) + ")"
     }
     const days = Math.floor(hours / 24)
     const remH = hours % 24
     return remH > 0
       ? strings.t("dayHour").arg(Commons.I18n.formatNumber(days, 0)).arg(Commons.I18n.formatNumber(remH, 0))
       : strings.t("day").arg(Commons.I18n.formatNumber(days, 0))
+  }
+
+  function formatReset(ms) {
+    const target = Number(ms)
+    if (!isFinite(target) || target <= 0) return ""
+    const dur = formatDuration(target)
+    const diffMin = Math.max(0, Math.round((target - root.nowMs) / 60000))
+    return diffMin < 1440 ? (dur + " (" + formatClock(target) + ")") : dur
   }
 
   function formatClock(ms) {
@@ -75,12 +102,52 @@ Panel {
     return isFinite(t) && t > 0 ? formatClock(t) : ""
   }
 
-  function tierMeta(item) {
-    const parts = []
-    if (item && item.tier) parts.push(String(item.tier))
-    const credits = item && Number(item.resetCredits) > 0 ? Math.floor(Number(item.resetCredits)) : 0
-    if (credits > 0) parts.push(strings.tn("resets", credits).arg(Commons.I18n.formatNumber(credits, 0)))
-    return parts.join(" · ")
+  Timer {
+    id: armResetTimer
+    interval: 5000
+    repeat: false
+    onTriggered: root.codexResetArmed = false
+  }
+
+  Timer {
+    id: clearNoticeTimer
+    interval: 6000
+    repeat: false
+    onTriggered: root.codexResetNotice = ""
+  }
+
+  Process {
+    id: resetProcess
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          const res = JSON.parse(text)
+          const outcome = String(res && res.outcome || "")
+          if (outcome === "reset" || outcome === "alreadyRedeemed") {
+            root.codexResetNotice = strings.t("resetDone")
+          } else if (outcome === "nothingToReset") {
+            root.codexResetNotice = strings.t("resetNothing")
+          } else if (outcome === "noCredit") {
+            root.codexResetNotice = strings.t("resetNone")
+          } else {
+            root.codexResetNotice = strings.t("resetFailed")
+          }
+        } catch (e) {
+          root.codexResetNotice = strings.t("resetFailed")
+        }
+        clearNoticeTimer.restart()
+      }
+    }
+    onExited: function (code) {
+      root.codexResetBusy = false
+      if (code !== 0 && root.codexResetNotice === "") {
+        root.codexResetNotice = strings.t("resetFailed")
+        clearNoticeTimer.restart()
+      }
+      root.refresh(false)
+    }
   }
 
   Process {
@@ -125,7 +192,12 @@ Panel {
   }
 
   onOpenedChanged: {
-    if (opened) root.nowMs = Date.now()
+    if (opened) {
+      root.nowMs = Date.now()
+    } else {
+      root.codexResetArmed = false
+      armResetTimer.stop()
+    }
   }
 
   WidgetButton {
@@ -150,7 +222,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Commons.Style.space(304))
+    contentWidth: panel.fittedContentWidth(Commons.Style.space(312))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
@@ -247,9 +319,13 @@ Panel {
           model: root.providers
 
           Column {
+            id: provCol
             required property var modelData
             width: column.width
             spacing: Commons.Style.space(5)
+
+            readonly property int credits: Number(modelData.resetCredits) > 0 ? Math.floor(Number(modelData.resetCredits)) : 0
+            readonly property string creditExpText: root.formatDuration(modelData.resetCreditExpiresAtMs)
 
             Rectangle {
               width: parent.width
@@ -277,7 +353,7 @@ Panel {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 textFormat: Text.PlainText
-                text: root.tierMeta(modelData)
+                text: String(modelData.tier || "")
                 color: root.dim
                 font.family: root.panelFont
                 font.pixelSize: Commons.Style.font.caption
@@ -342,6 +418,63 @@ Panel {
                     radius: parent.radius
                     color: pct >= 0.85 ? root.urgent : root.accent
                   }
+                }
+              }
+            }
+
+            // Codex reset credits bar + 2-step confirm button (earliest expiring credit)
+            Item {
+              visible: modelData.id === "codex" && (provCol.credits > 0 || root.codexResetNotice !== "")
+              width: parent.width
+              implicitHeight: Math.max(creditInfo.implicitHeight, resetCreditBtn.implicitHeight)
+
+              Text {
+                id: creditInfo
+                anchors.left: parent.left
+                anchors.right: resetCreditBtn.left
+                anchors.rightMargin: Commons.Style.space(6)
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                text: root.codexResetNotice !== ""
+                  ? root.codexResetNotice
+                  : (strings.tn("resets", provCol.credits).arg(Commons.I18n.formatNumber(provCol.credits, 0))
+                     + (provCol.creditExpText !== "" ? " · " + strings.t("expiresIn").arg(provCol.creditExpText) : ""))
+                color: root.codexResetNotice !== "" ? root.accent : root.dim
+                font.family: root.panelFont
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              Rectangle {
+                id: resetCreditBtn
+                visible: provCol.credits > 0
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                implicitWidth: resetCreditLabel.implicitWidth + Commons.Style.space(12)
+                implicitHeight: resetCreditLabel.implicitHeight + Commons.Style.space(6)
+                radius: Commons.Style.space(4)
+                color: root.codexResetArmed ? root.urgent : (resetCreditArea.containsMouse ? root.accent : root.track)
+
+                Text {
+                  id: resetCreditLabel
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: root.codexResetBusy
+                    ? strings.t("resetting")
+                    : (root.codexResetArmed ? strings.t("confirmReset") : strings.t("useReset"))
+                  color: root.ink
+                  font.family: root.panelFont
+                  font.pixelSize: Commons.Style.font.caption
+                  font.weight: root.codexResetArmed ? Font.DemiBold : Font.Normal
+                }
+
+                MouseArea {
+                  id: resetCreditArea
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  enabled: !root.codexResetBusy
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.triggerCodexReset()
                 }
               }
             }

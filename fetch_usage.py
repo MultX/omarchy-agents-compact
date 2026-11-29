@@ -9,8 +9,9 @@
   ~/.config/Claude/plan-usage-history.json (fh = 5h, sd = Weekly) and tier
   from ~/.claude.json.
 - Codex, OpenCode: reads ~/.local/state/omarchy/agents/usage/*.json
-  (including reset timestamps and Codex resetCredits), and optionally runs
-  omarchy-agent-usage-update --limits-only when --refresh is passed.
+  (including reset timestamps and Codex resetCredits + earliest expiry).
+- --consume-codex-reset: redeems the earliest-expiring available Codex reset
+  credit via `codex app-server` JSON-RPC (`account/rateLimitResetCredit/consume`).
 Never logs or emits tokens, emails, or secrets.
 """
 
@@ -22,9 +23,14 @@ import json
 import math
 import os
 import re
+import select
+import shutil
 import subprocess
+import tempfile
+import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +150,7 @@ def collect_agy() -> dict[str, Any]:
     "tier": "",
     "status": "",
     "resetCredits": 0,
+    "resetCreditExpiresAtMs": 0,
     "limits": [],
   }
   token = agy_token()
@@ -283,6 +290,7 @@ def collect_claude_desktop_fallback() -> dict[str, Any] | None:
     "tier": claude_tier_from_profile(),
     "status": "",
     "resetCredits": 0,
+    "resetCreditExpiresAtMs": 0,
     "limits": limits,
   }
 
@@ -309,6 +317,7 @@ def collect_omarchy_provider(agent_id: str, fallback_name: str, always_show: boo
   status = clean_text(data.get("usageStatusText"), 48)
   rc = data.get("resetCredits") if isinstance(data.get("resetCredits"), dict) else {}
   avail_resets = rc.get("available") if isinstance(rc.get("available"), int) and not isinstance(rc.get("available"), bool) else 0
+  next_exp_iso = parse_iso(rc.get("nextExpiresAt"))
   if not limits and not status and not always_show:
     return None
   return {
@@ -317,23 +326,25 @@ def collect_omarchy_provider(agent_id: str, fallback_name: str, always_show: boo
     "tier": clean_text(data.get("tierLabel"), 20),
     "status": status,
     "resetCredits": max(0, avail_resets),
+    "resetCreditExpiresAtMs": iso_to_ms(next_exp_iso),
     "limits": limits,
   }
 
 
-def refresh_omarchy_collectors() -> None:
+def refresh_omarchy_collectors(agents: list[str], force: bool = False) -> None:
   updater = Path("/usr/share/omarchy/bin/omarchy-agent-usage-update")
   if not updater.is_file():
     return
   env = dict(os.environ)
   env.setdefault("OMARCHY_PATH", "/usr/share/omarchy")
+  flag = "--force" if force else "--limits-only"
   try:
     subprocess.run(
-      [str(updater), "--limits-only", "codex", "opencode", "claude"],
+      [str(updater), flag, *agents],
       stdin=subprocess.DEVNULL,
       stdout=subprocess.DEVNULL,
       stderr=subprocess.DEVNULL,
-      timeout=15,
+      timeout=20,
       env=env,
       check=False,
     )
@@ -341,17 +352,141 @@ def refresh_omarchy_collectors() -> None:
     pass
 
 
+def find_codex_bin() -> str | None:
+  found = shutil.which("codex")
+  if found:
+    return found
+  for candidate in (
+    Path.home() / ".local" / "share" / "mise" / "shims" / "codex",
+    Path.home() / ".local" / "share" / "mise" / "installs" / "codex" / "latest" / "bin" / "codex",
+    Path.home() / ".local" / "bin" / "codex",
+  ):
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+      return str(candidate)
+  return None
+
+
+def rpc_send(proc: subprocess.Popen[str], msg: dict[str, Any]) -> None:
+  assert proc.stdin is not None
+  proc.stdin.write(json.dumps(msg) + "\n")
+  proc.stdin.flush()
+
+
+def rpc_request(proc: subprocess.Popen[str], req_id: int, method: str, params: dict[str, Any] | None = None, timeout: float = 10.0) -> dict[str, Any]:
+  msg: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+  if params is not None:
+    msg["params"] = params
+  rpc_send(proc, msg)
+  assert proc.stdout is not None
+  deadline = time.monotonic() + timeout
+  while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+      raise TimeoutError(f"codex app-server timeout on {method}")
+    ready, _, _ = select.select([proc.stdout], [], [], remaining)
+    if not ready:
+      raise TimeoutError(f"codex app-server timeout on {method}")
+    line = proc.stdout.readline()
+    if not line:
+      raise RuntimeError(f"codex app-server closed on {method}")
+    try:
+      parsed = json.loads(line)
+    except ValueError:
+      continue
+    if isinstance(parsed, dict) and parsed.get("id") == req_id:
+      return parsed
+
+
+def consume_codex_reset(dry_run: bool = False) -> dict[str, Any]:
+  codex = find_codex_bin()
+  if not codex:
+    return {"ok": False, "outcome": "error", "detail": "codex binary not found"}
+  stderr_file = tempfile.TemporaryFile("w+", errors="replace")
+  proc = subprocess.Popen(
+    [codex, "-s", "read-only", "-a", "on-request", "app-server"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=stderr_file,
+    text=True,
+  )
+  try:
+    rpc_request(proc, 1, "initialize", {"clientInfo": {"name": "mtx-agents", "version": "1"}}, timeout=8)
+    rpc_send(proc, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+    limits_msg = rpc_request(proc, 2, "account/rateLimits/read", {}, timeout=10)
+    if isinstance(limits_msg.get("error"), dict):
+      return {"ok": False, "outcome": "error", "detail": "rateLimits/read failed"}
+    result = limits_msg.get("result") if isinstance(limits_msg.get("result"), dict) else {}
+    rc = result.get("rateLimitResetCredits") if isinstance(result.get("rateLimitResetCredits"), dict) else {}
+    credits = rc.get("credits") if isinstance(rc.get("credits"), list) else []
+    available = [c for c in credits if isinstance(c, dict) and c.get("status") == "available" and isinstance(c.get("id"), str) and c["id"]]
+    if not available:
+      return {"ok": True, "outcome": "noCredit"}
+
+    # Pick the credit expiring soonest (positive expiresAt first, then earliest grantedAt)
+    def sort_key(c: dict[str, Any]) -> tuple[int, int, int]:
+      exp = c.get("expiresAt")
+      has_exp = isinstance(exp, int) and not isinstance(exp, bool) and exp > 0
+      granted = c.get("grantedAt") if isinstance(c.get("grantedAt"), int) else 0
+      return (0 if has_exp else 1, exp if has_exp else 0, granted)
+
+    chosen = min(available, key=sort_key)
+    if dry_run:
+      return {
+        "ok": True,
+        "outcome": "dryRun",
+        "available": len(available),
+        "earliestExpiresAt": chosen.get("expiresAt"),
+      }
+
+    consume_msg = rpc_request(
+      proc,
+      3,
+      "account/rateLimitResetCredit/consume",
+      {"creditId": chosen["id"], "idempotencyKey": str(uuid.uuid4())},
+      timeout=12,
+    )
+    if isinstance(consume_msg.get("error"), dict):
+      return {"ok": False, "outcome": "error", "detail": "consume RPC failed"}
+    c_res = consume_msg.get("result") if isinstance(consume_msg.get("result"), dict) else {}
+    outcome = clean_text(c_res.get("outcome") or "error", 32)
+    return {"ok": outcome in ("reset", "alreadyRedeemed", "nothingToReset", "noCredit"), "outcome": outcome}
+  except Exception:
+    return {"ok": False, "outcome": "error"}
+  finally:
+    try:
+      proc.terminate()
+      proc.wait(timeout=2)
+    except Exception:
+      try:
+        proc.kill()
+      except Exception:
+        pass
+    stderr_file.close()
+
+
 def main() -> int:
   parser = argparse.ArgumentParser()
   parser.add_argument("--refresh", action="store_true")
+  parser.add_argument("--consume-codex-reset", action="store_true")
+  parser.add_argument("--dry-run-codex-reset", action="store_true")
   args = parser.parse_args()
 
+  if args.dry_run_codex_reset:
+    print(json.dumps(consume_codex_reset(dry_run=True), ensure_ascii=False))
+    return 0
+
+  if args.consume_codex_reset:
+    res = consume_codex_reset(dry_run=False)
+    if res.get("outcome") in ("reset", "alreadyRedeemed"):
+      refresh_omarchy_collectors(["codex"], force=True)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("ok") else 1
+
   if args.refresh:
-    refresh_omarchy_collectors()
+    refresh_omarchy_collectors(["codex", "opencode", "claude"], force=False)
 
   providers: list[dict[str, Any]] = [collect_agy()]
 
-  # Claude: prefer live OAuth limits if available, else Claude Desktop plan-usage-history.json
   claude = collect_omarchy_provider("claude", "Claude", always_show=False)
   if claude and claude["limits"]:
     claude["name"] = "Claude"

@@ -15,5 +15,13 @@
     "few": "%1 сброса",
     "many": "%1 сбросов",
     "other": "%1 сбросов"
-  }
+  },
+  "expiresIn": "истекает %1",
+  "useReset": "Сбросить",
+  "confirmReset": "Точно?",
+  "resetting": "…",
+  "resetDone": "Лимит сброшен",
+  "resetNothing": "Нечего сбрасывать",
+  "resetNone": "Нет кредитов",
+  "resetFailed": "Ошибка сброса"
 }
