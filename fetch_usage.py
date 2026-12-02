@@ -39,6 +39,7 @@ MAX_HTTP_BYTES = 262_144
 HTTP_TIMEOUT = 8
 USAGE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "omarchy" / "agents" / "usage"
 AGY_DIR = Path(os.environ.get("AGY_DIR") or (Path.home() / ".gemini" / "antigravity-cli"))
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "omarchy" / "agents-compact.json"
 CLAUDE_DESKTOP_HISTORY = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "Claude" / "plan-usage-history.json"
 CLAUDE_PROFILE = Path.home() / ".claude.json"
 
@@ -102,19 +103,61 @@ def http_post_json(endpoint: str, token: str, body: dict[str, Any] | None = None
     return data if isinstance(data, dict) else {}
 
 
-def agy_token() -> str:
-  try:
-    raw = subprocess.check_output(
-      ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"],
-      text=True, stderr=subprocess.DEVNULL, timeout=3,
-    )
-    data = json.loads(raw) if raw.strip() else {}
-  except Exception:
-    data = {}
-  if not isinstance(data, dict) or not data:
-    data = read_json_file(AGY_DIR / "antigravity-oauth-token")
+def agy_token(agy_dir: Path, use_keyring: bool = True) -> str:
+  data: dict[str, Any] = {}
+  if use_keyring:
+    try:
+      raw = subprocess.check_output(
+        ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"],
+        text=True, stderr=subprocess.DEVNULL, timeout=3,
+      )
+      parsed = json.loads(raw) if raw.strip() else {}
+      if isinstance(parsed, dict):
+        data = parsed
+    except Exception:
+      data = {}
+  if not data:
+    for candidate in (
+      agy_dir / "antigravity-oauth-token",
+      agy_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token",
+    ):
+      if candidate.is_file():
+        data = read_json_file(candidate)
+        if data:
+          break
   token = data.get("token") if isinstance(data.get("token"), dict) else {}
   return str(token.get("access_token") or data.get("access_token") or "")
+
+
+def load_extra_agy_profiles() -> list[tuple[str, str, Path]]:
+  """Load extra Antigravity profile directories from ~/.config/omarchy/agents-compact.json
+  and auto-discover ~/.agy-profile-* directories."""
+  cfg = read_json_file(CONFIG_PATH)
+  raw_list = cfg.get("agyProfiles") if isinstance(cfg.get("agyProfiles"), list) else []
+  seen: set[Path] = {AGY_DIR.resolve(), Path.home().resolve()}
+  profiles: list[tuple[str, str, Path]] = []
+
+  def add_entry(path_str: str, custom_name: str = "") -> None:
+    p = Path(os.path.expanduser(path_str)).resolve()
+    if p in seen:
+      return
+    seen.add(p)
+    idx = len(profiles) + 2
+    slug = re.sub(r"[^a-z0-9_-]+", "-", p.name.lower()).strip("-") or f"profile-{idx}"
+    name = clean_text(custom_name, 28) if custom_name else f"Antigravity #{idx}"
+    profiles.append((f"agy-{slug}", name, p))
+
+  for entry in raw_list:
+    if isinstance(entry, str) and entry.strip():
+      add_entry(entry.strip())
+    elif isinstance(entry, dict) and isinstance(entry.get("dir"), str) and entry["dir"].strip():
+      add_entry(entry["dir"].strip(), str(entry.get("name") or ""))
+
+  for cand in sorted(Path.home().glob(".agy-profile-*")):
+    if cand.is_dir():
+      add_entry(str(cand))
+
+  return profiles
 
 
 def used_fraction(remaining: Any) -> float | None:
@@ -143,17 +186,22 @@ def extract_tier(assist: dict[str, Any]) -> str:
   return ""
 
 
-def collect_agy() -> dict[str, Any]:
+def collect_agy(
+  profile_id: str = "agy",
+  display_name: str = "Antigravity",
+  agy_dir: Path = AGY_DIR,
+  use_keyring: bool = True,
+) -> dict[str, Any]:
   item: dict[str, Any] = {
-    "id": "agy",
-    "name": "Antigravity",
+    "id": profile_id,
+    "name": display_name,
     "tier": "",
     "status": "",
     "resetCredits": 0,
     "resetCreditExpiresAtMs": 0,
     "limits": [],
   }
-  token = agy_token()
+  token = agy_token(agy_dir, use_keyring=use_keyring)
   if not token:
     item["status"] = "Waiting for auth"
     return item
@@ -168,7 +216,7 @@ def collect_agy() -> dict[str, Any]:
     limits: list[dict[str, Any]] = []
     avail_3p_reset = ""
 
-    # 1. Live Gemini quota from fetchAvailableModels
+    # 1. Live Gemini 5h quota from fetchAvailableModels
     try:
       avail = http_post_json("fetchAvailableModels", token, body)
       models = avail.get("models") if isinstance(avail.get("models"), dict) else {}
@@ -190,14 +238,14 @@ def collect_agy() -> dict[str, Any]:
           avail_3p_reset = parse_iso(q.get("resetTime"))
       if gemini_used is not None:
         limits.append({
-          "label": "Gemini",
+          "label": "Gemini 5h",
           "percent": gemini_used,
           "resetsAt": gemini_reset,
         })
     except Exception:
       pass
 
-    # 2. Group quotas (Claude/GPT 3P, or Gemini weekly if present) from retrieveUserQuotaSummary
+    # 2. Group quotas (Claude/GPT 5h + Weekly, or Gemini weekly if present) from retrieveUserQuotaSummary
     try:
       summary = http_post_json("retrieveUserQuotaSummary", token, body)
       groups = summary.get("groups") if isinstance(summary.get("groups"), list) else []
@@ -207,9 +255,18 @@ def collect_agy() -> dict[str, Any]:
         gname = clean_text(group.get("displayName"), 32)
         short = "Claude/GPT" if "claude" in gname.lower() else ("Gemini" if "gemini" in gname.lower() else (gname or "3P"))
         buckets = group.get("buckets") if isinstance(group.get("buckets"), list) else []
+        group_weekly_reset = ""
         for b in buckets:
-          if not isinstance(b, dict) or b.get("disabled") is True:
-            continue
+          if isinstance(b, dict) and "week" in str(b.get("window") or b.get("bucketId") or "").lower():
+            group_weekly_reset = parse_iso(b.get("resetTime") or b.get("reset_time"))
+            break
+        # Show 5h before Weekly for readability
+        ordered = sorted(
+          [b for b in buckets if isinstance(b, dict)],
+          key=lambda b: 0 if "5h" in str(b.get("window") or b.get("bucketId") or "").lower() else 1,
+        )
+        for b in ordered:
+          disabled = b.get("disabled") is True
           u = used_fraction(b.get("remainingFraction", b.get("remaining_fraction")))
           if u is None:
             continue
@@ -217,7 +274,13 @@ def collect_agy() -> dict[str, Any]:
           wlabel = "Weekly" if "week" in win else ("5h" if "5h" in win else "")
           label = f"{short} {wlabel}".strip()
           reset = parse_iso(b.get("resetTime") or b.get("reset_time"))
-          if not reset and short == "Claude/GPT" and wlabel == "5h" and u > 0 and avail_3p_reset:
+          if disabled:
+            # When weekly limit is hit, Google marks 5h bucket disabled with remainingFraction=1;
+            # show 100% used until weekly reset so both 5h and Weekly remain visible.
+            u = 1.0
+            if not reset:
+              reset = group_weekly_reset or avail_3p_reset
+          elif not reset and short == "Claude/GPT" and wlabel == "5h" and u > 0 and avail_3p_reset:
             reset = avail_3p_reset
           limits.append({
             "label": label,
@@ -486,6 +549,8 @@ def main() -> int:
     refresh_omarchy_collectors(["codex", "opencode", "claude"], force=False)
 
   providers: list[dict[str, Any]] = [collect_agy()]
+  for pid, pname, pdir in load_extra_agy_profiles():
+    providers.append(collect_agy(profile_id=pid, display_name=pname, agy_dir=pdir, use_keyring=False))
 
   claude = collect_omarchy_provider("claude", "Claude", always_show=False)
   if claude and claude["limits"]:
