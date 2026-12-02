@@ -100,7 +100,7 @@ Panel {
   }
 
   function limitRows(limits) {
-    if (!Array.isArray(limits) || limits.length === 0) return []
+    if (!limits || !limits.length) return []
     const rows = []
     let i = 0
     while (i < limits.length) {
