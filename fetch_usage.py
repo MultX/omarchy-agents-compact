@@ -300,22 +300,112 @@ def collect_agy(
   return item
 
 
+def _claude_tier_from_str(raw: str) -> str:
+  match = re.search(r"max_(\d+x)", raw, re.IGNORECASE)
+  if match:
+    return f"Max {match.group(1)}"
+  low = raw.lower()
+  if "max" in low:
+    return "Max"
+  if "pro" in low:
+    return "Pro"
+  if "team" in low:
+    return "Team"
+  return ""
+
+
 def claude_tier_from_profile() -> str:
   acct = read_json_file(CLAUDE_PROFILE).get("oauthAccount")
   if not isinstance(acct, dict):
     return ""
   tier = str(acct.get("userRateLimitTier") or acct.get("organizationRateLimitTier") or "")
-  match = re.search(r"max_(\d+x)", tier, re.IGNORECASE)
-  if match:
-    return f"Max {match.group(1)}"
-  org_type = str(acct.get("organizationType") or "").lower()
-  if "max" in org_type:
-    return "Max"
-  if "pro" in org_type:
-    return "Pro"
-  if "team" in org_type:
-    return "Team"
-  return ""
+  res = _claude_tier_from_str(tier)
+  if res:
+    return res
+  return _claude_tier_from_str(str(acct.get("organizationType") or ""))
+
+
+def collect_claude_oauth_profile() -> dict[str, Any] | None:
+  """Fetch live Claude 5h/Weekly limits + resetsAt from a direct Claude Code OAuth profile
+  (e.g. ~/.config/claude-personal/.credentials.json when default ~/.claude uses a proxy)."""
+  cfg = read_json_file(CONFIG_PATH)
+  candidates: list[Path] = []
+  cfg_dir = cfg.get("claudeProfileDir")
+  if isinstance(cfg_dir, str) and cfg_dir.strip():
+    candidates.append(Path(os.path.expanduser(cfg_dir.strip())))
+  candidates.extend([
+    Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "claude-personal",
+    Path.home() / ".claude",
+  ])
+
+  token = ""
+  tier = ""
+  seen: set[Path] = set()
+  for base in candidates:
+    try:
+      resolved = base.resolve()
+    except Exception:
+      continue
+    if resolved in seen:
+      continue
+    seen.add(resolved)
+    creds = read_json_file(resolved / ".credentials.json")
+    oauth = creds.get("claudeAiOauth")
+    if isinstance(oauth, dict) and isinstance(oauth.get("accessToken"), str) and oauth["accessToken"].strip():
+      token = oauth["accessToken"].strip()
+      tier = _claude_tier_from_str(str(oauth.get("rateLimitTier") or oauth.get("subscriptionType") or ""))
+      break
+
+  if not token:
+    return None
+
+  try:
+    req = urllib.request.Request(
+      "https://api.anthropic.com/api/oauth/usage",
+      headers={
+        "Authorization": f"Bearer {token}",
+        "anthropic-beta": "oauth-2025-04-20",
+        "Accept": "application/json",
+        "User-Agent": "claude-code/2.1",
+      },
+      method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+      raw = resp.read(MAX_HTTP_BYTES + 1)
+      if len(raw) > MAX_HTTP_BYTES:
+        return None
+      data = json.loads(raw.decode("utf-8", errors="replace"))
+    if not isinstance(data, dict):
+      return None
+
+    limits: list[dict[str, Any]] = []
+    for key, label in (("five_hour", "5h"), ("seven_day", "Weekly")):
+      bucket = data.get(key)
+      if not isinstance(bucket, dict):
+        continue
+      val = bucket.get("utilization_precise")
+      if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        val = bucket.get("utilization")
+      if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        continue
+      limits.append({
+        "label": label,
+        "percent": round(max(0.0, min(1.0, float(val) / 100.0)), 4),
+        "resetsAt": parse_iso(bucket.get("resets_at")),
+      })
+    if not limits:
+      return None
+    return {
+      "id": "claude",
+      "name": "Claude",
+      "tier": tier or claude_tier_from_profile(),
+      "status": "",
+      "resetCredits": 0,
+      "resetCreditExpiresAtMs": 0,
+      "limits": limits,
+    }
+  except Exception:
+    return None
 
 
 def collect_claude_desktop_fallback() -> dict[str, Any] | None:
@@ -559,11 +649,15 @@ def main() -> int:
       claude["tier"] = claude_tier_from_profile()
     providers.append(claude)
   else:
-    desktop = collect_claude_desktop_fallback()
-    if desktop is not None:
-      providers.append(desktop)
-    elif claude is not None:
-      providers.append(claude)
+    oauth_claude = collect_claude_oauth_profile()
+    if oauth_claude is not None:
+      providers.append(oauth_claude)
+    else:
+      desktop = collect_claude_desktop_fallback()
+      if desktop is not None:
+        providers.append(desktop)
+      elif claude is not None:
+        providers.append(claude)
 
   for pid, name in (("codex", "Codex"), ("opencode", "OpenCode")):
     entry = collect_omarchy_provider(pid, name, always_show=False)
