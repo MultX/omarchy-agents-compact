@@ -83,12 +83,51 @@ Panel {
       : strings.t("day").arg(Commons.I18n.formatNumber(days, 0))
   }
 
-  function formatReset(ms) {
+  function formatReset(ms, compact) {
     const target = Number(ms)
     if (!isFinite(target) || target <= 0) return ""
     const dur = formatDuration(target)
+    if (compact) return dur
     const diffMin = Math.max(0, Math.round((target - root.nowMs) / 60000))
     return diffMin < 1440 ? (dur + " (" + formatClock(target) + ")") : dur
+  }
+
+  function splitLimitLabel(label) {
+    const s = String(label || "").trim()
+    const m = s.match(/^(.*?)\s*(5h|Weekly)$/i)
+    if (!m) return { prefix: "", window: "" }
+    return { prefix: m[1].trim(), window: m[2] }
+  }
+
+  function limitRows(limits) {
+    if (!Array.isArray(limits) || limits.length === 0) return []
+    const rows = []
+    let i = 0
+    while (i < limits.length) {
+      const cur = limits[i]
+      const next = i + 1 < limits.length ? limits[i + 1] : null
+      if (next) {
+        const a = splitLimitLabel(cur.label)
+        const b = splitLimitLabel(next.label)
+        if (a.window !== "" && b.window !== "" && a.prefix === b.prefix && a.window.toLowerCase() !== b.window.toLowerCase()) {
+          rows.push({
+            group: a.prefix,
+            items: [
+              { label: a.window, percent: cur.percent, resetsAtMs: cur.resetsAtMs },
+              { label: b.window, percent: next.percent, resetsAtMs: next.resetsAtMs }
+            ]
+          })
+          i += 2
+          continue
+        }
+      }
+      rows.push({
+        group: "",
+        items: [cur]
+      })
+      i += 1
+    }
+    return rows
   }
 
   function formatClock(ms) {
@@ -222,7 +261,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Commons.Style.space(312))
+    contentWidth: panel.fittedContentWidth(Commons.Style.space(356))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
@@ -372,51 +411,87 @@ Panel {
             }
 
             Repeater {
-              model: modelData.limits || []
+              model: root.limitRows(modelData.limits)
 
               Column {
+                id: rowGroup
                 required property var modelData
                 width: column.width
                 spacing: Commons.Style.space(2)
 
-                readonly property real pct: Math.max(0, Math.min(1, Number(modelData.percent) || 0))
-                readonly property string resetText: root.formatReset(modelData.resetsAtMs)
+                readonly property bool isPair: modelData.items && modelData.items.length > 1
+                readonly property real cellGap: Commons.Style.space(10)
 
-                Item {
+                Text {
+                  visible: String(rowGroup.modelData.group || "") !== ""
                   width: parent.width
-                  implicitHeight: limitLabel.implicitHeight
-
-                  Text {
-                    id: limitLabel
-                    anchors.left: parent.left
-                    textFormat: Text.PlainText
-                    text: String(modelData.label || "")
-                    color: root.dim
-                    font.family: root.panelFont
-                    font.pixelSize: Commons.Style.font.caption
-                  }
-
-                  Text {
-                    anchors.right: parent.right
-                    textFormat: Text.PlainText
-                    text: Math.round(pct * 100) + "%" + (resetText !== "" ? " · ↻ " + resetText : "")
-                    color: pct >= 0.85 ? root.urgent : root.ink
-                    font.family: root.panelFont
-                    font.pixelSize: Commons.Style.font.caption
-                  }
+                  textFormat: Text.PlainText
+                  text: String(rowGroup.modelData.group || "")
+                  color: root.dim
+                  font.family: root.panelFont
+                  font.pixelSize: Commons.Style.font.caption
+                  font.weight: Font.Medium
                 }
 
-                Rectangle {
+                Row {
                   width: parent.width
-                  height: Commons.Style.space(4)
-                  radius: Commons.Style.space(2)
-                  color: root.track
+                  spacing: rowGroup.cellGap
 
-                  Rectangle {
-                    width: Math.round(parent.width * pct)
-                    height: parent.height
-                    radius: parent.radius
-                    color: pct >= 0.85 ? root.urgent : root.accent
+                  Repeater {
+                    model: rowGroup.modelData.items || []
+
+                    Column {
+                      required property var modelData
+                      width: rowGroup.isPair
+                        ? Math.floor((rowGroup.width - rowGroup.cellGap) / 2)
+                        : rowGroup.width
+                      spacing: Commons.Style.space(2)
+
+                      readonly property real pct: Math.max(0, Math.min(1, Number(modelData.percent) || 0))
+                      readonly property string resetText: root.formatReset(modelData.resetsAtMs, rowGroup.isPair)
+
+                      Item {
+                        width: parent.width
+                        implicitHeight: Math.max(limitLabel.implicitHeight, limitValue.implicitHeight)
+
+                        Text {
+                          id: limitLabel
+                          anchors.left: parent.left
+                          anchors.right: limitValue.left
+                          anchors.rightMargin: Commons.Style.space(4)
+                          textFormat: Text.PlainText
+                          elide: Text.ElideRight
+                          text: String(modelData.label || "")
+                          color: root.dim
+                          font.family: root.panelFont
+                          font.pixelSize: Commons.Style.font.caption
+                        }
+
+                        Text {
+                          id: limitValue
+                          anchors.right: parent.right
+                          textFormat: Text.PlainText
+                          text: Math.round(pct * 100) + "%" + (resetText !== "" ? " · ↻ " + resetText : "")
+                          color: pct >= 0.85 ? root.urgent : root.ink
+                          font.family: root.panelFont
+                          font.pixelSize: Commons.Style.font.caption
+                        }
+                      }
+
+                      Rectangle {
+                        width: parent.width
+                        height: Commons.Style.space(4)
+                        radius: Commons.Style.space(2)
+                        color: root.track
+
+                        Rectangle {
+                          width: Math.round(parent.width * pct)
+                          height: parent.height
+                          radius: parent.radius
+                          color: pct >= 0.85 ? root.urgent : root.accent
+                        }
+                      }
+                    }
                   }
                 }
               }
