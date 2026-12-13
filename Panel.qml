@@ -85,11 +85,29 @@ Panel {
 
   function formatReset(ms, compact) {
     const target = Number(ms)
-    if (!isFinite(target) || target <= 0) return ""
-    const dur = formatDuration(target)
-    if (compact) return dur
-    const diffMin = Math.max(0, Math.round((target - root.nowMs) / 60000))
-    return diffMin < 1440 ? (dur + " (" + formatClock(target) + ")") : dur
+    if (!isFinite(target) || target <= 0 || !isFinite(new Date(target).getTime())) return ""
+    if (target <= root.nowMs) return strings.t("resetDue")
+    const duration = formatDuration(Math.max(target, root.nowMs + 60000))
+    return compact || target - root.nowMs >= 86400000 ? duration : duration + " (" + formatClock(target) + ")"
+  }
+
+  function resetTooltip(ms) {
+    const target = Number(ms)
+    const date = new Date(target)
+    if (!isFinite(target) || target <= 0 || !isFinite(date.getTime())) return strings.t("resetUnknown")
+    const timestamp = date.toLocaleString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)
+    return strings.t(target <= root.nowMs ? "resetPendingAt" : "resetAt").arg(timestamp)
+  }
+
+  function statusText(status) {
+    switch (String(status || "")) {
+      case "Waiting for auth": return strings.t("waitingAuth")
+      case "Sign-in expired": return strings.t("signInExpired")
+      case "Limits paused": return strings.t("limitsPaused")
+      case "Unavailable": return strings.t("unavailable")
+      case "Offline": return strings.t("offline")
+      default: return String(status || "")
+    }
   }
 
   function splitLimitLabel(label) {
@@ -400,10 +418,13 @@ Panel {
             }
 
             Text {
-              visible: (!modelData.limits || modelData.limits.length === 0) && String(modelData.status || "") !== ""
+              visible: String(modelData.status || "") !== ""
+                && (modelData.id === "claude-desktop" || !modelData.limits || modelData.limits.length === 0)
               width: parent.width
               textFormat: Text.PlainText
-              text: String(modelData.status || "") === "Waiting for auth" ? strings.t("waitingAuth") : String(modelData.status || "")
+              text: modelData.id === "claude-desktop"
+                ? strings.t("claudeCodeStatus").arg(root.statusText(modelData.status))
+                : root.statusText(modelData.status)
               color: root.dim
               font.family: root.panelFont
               font.pixelSize: Commons.Style.font.caption
@@ -449,6 +470,15 @@ Panel {
 
                       readonly property real pct: Math.max(0, Math.min(1, Number(modelData.percent) || 0))
                       readonly property string resetText: root.formatReset(modelData.resetsAtMs, rowGroup.isPair)
+
+                      HoverHandler {
+                        id: resetHover
+                      }
+
+                      PanelToolTip {
+                        visible: resetHover.hovered
+                        text: root.resetTooltip(modelData.resetsAtMs)
+                      }
 
                       Item {
                         width: parent.width

@@ -1,13 +1,9 @@
 #!/usr/bin/python3
 """Compact AI subscription usage collector for the mtx.agents Omarchy bar plugin.
 
-- Antigravity: queries Google Cloud Code v1internal:loadCodeAssist,
-  v1internal:fetchAvailableModels (live Gemini quota + reset time), and
-  v1internal:retrieveUserQuotaSummary (Claude/GPT 3P quota + reset time).
-- Claude: reads ~/.local/state/omarchy/agents/usage/claude.json when OAuth
-  limits are present, otherwise falls back to Claude Desktop's local
-  ~/.config/Claude/plan-usage-history.json (fh = 5h, sd = Weekly) and tier
-  from ~/.claude.json.
+- Antigravity: asks the installed CLI for each profile's usage and reset times.
+- Claude: reads real reset times for the configured or personal OAuth profile.
+  Claude Desktop history is labeled separately and never supplies deadlines.
 - Codex, OpenCode: reads ~/.local/state/omarchy/agents/usage/*.json
   (including reset timestamps and Codex resetCredits + earliest expiry).
 - --consume-codex-reset: redeems the earliest-expiring available Codex reset
@@ -28,13 +24,11 @@ import shutil
 import subprocess
 import tempfile
 import time
-import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
-CLOUD_CODE_BASE = "https://daily-cloudcode-pa.googleapis.com"
 MAX_HTTP_BYTES = 262_144
 HTTP_TIMEOUT = 8
 USAGE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "omarchy" / "agents" / "usage"
@@ -58,8 +52,8 @@ def parse_iso(value: Any) -> str:
     parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
       parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-  except ValueError:
+    return parsed.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+  except (ValueError, OverflowError):
     return ""
 
 
@@ -70,63 +64,21 @@ def iso_to_ms(iso: str) -> int:
     parsed = dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
       parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return int(parsed.timestamp() * 1000)
-  except ValueError:
+    return max(0, int(parsed.timestamp() * 1000))
+  except (ValueError, OverflowError, OSError):
     return 0
 
 
 def read_json_file(path: Path, max_bytes: int = 262_144) -> dict[str, Any]:
   try:
-    raw = path.read_bytes()[:max_bytes]
+    with path.open("rb") as handle:
+      raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+      return {}
     data = json.loads(raw.decode("utf-8", errors="replace"))
     return data if isinstance(data, dict) else {}
   except Exception:
     return {}
-
-
-def http_post_json(endpoint: str, token: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-  req = urllib.request.Request(
-    f"{CLOUD_CODE_BASE}/v1internal:{endpoint}",
-    data=json.dumps(body or {}).encode("utf-8"),
-    headers={
-      "Authorization": f"Bearer {token}",
-      "Content-Type": "application/json",
-      "User-Agent": "antigravity",
-    },
-    method="POST",
-  )
-  with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-    raw = resp.read(MAX_HTTP_BYTES + 1)
-    if len(raw) > MAX_HTTP_BYTES:
-      raise ValueError("oversized response")
-    data = json.loads(raw.decode("utf-8", errors="replace"))
-    return data if isinstance(data, dict) else {}
-
-
-def agy_token(agy_dir: Path, use_keyring: bool = True) -> str:
-  data: dict[str, Any] = {}
-  if use_keyring:
-    try:
-      raw = subprocess.check_output(
-        ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"],
-        text=True, stderr=subprocess.DEVNULL, timeout=3,
-      )
-      parsed = json.loads(raw) if raw.strip() else {}
-      if isinstance(parsed, dict):
-        data = parsed
-    except Exception:
-      data = {}
-  if not data:
-    for candidate in (
-      agy_dir / "antigravity-oauth-token",
-      agy_dir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token",
-    ):
-      if candidate.is_file():
-        data = read_json_file(candidate)
-        if data:
-          break
-  token = data.get("token") if isinstance(data.get("token"), dict) else {}
-  return str(token.get("access_token") or data.get("access_token") or "")
 
 
 def load_extra_agy_profiles() -> list[tuple[str, str, Path]]:
@@ -134,14 +86,16 @@ def load_extra_agy_profiles() -> list[tuple[str, str, Path]]:
   and auto-discover ~/.agy-profile-* directories."""
   cfg = read_json_file(CONFIG_PATH)
   raw_list = cfg.get("agyProfiles") if isinstance(cfg.get("agyProfiles"), list) else []
-  seen: set[Path] = {AGY_DIR.resolve(), Path.home().resolve()}
+  seen: set[Path] = {AGY_DIR.resolve(), (Path.home() / ".gemini" / "antigravity-cli").resolve()}
   profiles: list[tuple[str, str, Path]] = []
 
   def add_entry(path_str: str, custom_name: str = "") -> None:
-    p = Path(os.path.expanduser(path_str)).resolve()
-    if p in seen:
+    p = Path(os.path.abspath(os.path.expanduser(path_str)))
+    _, cli_dir = agy_profile_paths(p)
+    identity = cli_dir.resolve()
+    if identity in seen:
       return
-    seen.add(p)
+    seen.add(identity)
     idx = len(profiles) + 2
     slug = re.sub(r"[^a-z0-9_-]+", "-", p.name.lower()).strip("-") or f"profile-{idx}"
     name = clean_text(custom_name, 28) if custom_name else f"Antigravity #{idx}"
@@ -172,18 +126,132 @@ def used_fraction(remaining: Any) -> float | None:
   return round(max(0.0, min(1.0, 1.0 - val)), 4)
 
 
-def extract_tier(assist: dict[str, Any]) -> str:
-  for key in ("paidTier", "currentTier"):
-    tier = assist.get(key)
+def extract_tier(data: dict[str, Any]) -> str:
+  for key in ("paidTier", "currentTier", "tierLabel", "user_tier", "tier", "subscriptionType"):
+    tier = data.get(key)
     if isinstance(tier, dict):
       name = clean_text(tier.get("name"), 32)
-      tid = clean_text(tier.get("id"), 32).lower()
-      for word in ("ultra", "pro", "free"):
-        if word in tid or word in name.lower():
-          return word.capitalize()
-      if name:
-        return name
+      tid = clean_text(tier.get("id"), 32)
+    elif isinstance(tier, str):
+      name, tid = clean_text(tier, 32), ""
+    else:
+      continue
+    for word in ("ultra", "pro", "free"):
+      if word in tid.lower() or word in name.lower():
+        return word.capitalize()
+    if name or tid:
+      return name or tid
   return ""
+
+
+def agy_profile_paths(path: Path) -> tuple[Path, Path]:
+  """Return the profile home and CLI directory for a root or standard CLI dir."""
+  path = Path(os.path.abspath(path.expanduser()))
+  if path.name == "antigravity-cli" and path.parent.name == ".gemini":
+    return path.parent.parent, path
+  if path.name == "antigravity-cli" or (path / "antigravity-oauth-token").is_file() or (path / "settings.json").is_file():
+    return path, path
+  return path, path / ".gemini" / "antigravity-cli"
+
+
+def agy_window(bucket: dict[str, Any]) -> str:
+  fields = " ".join(str(bucket.get(key) or "") for key in
+                    ("window", "bucketId", "bucket_id", "id", "displayName", "name")).lower()
+  if re.search(r"week|seven|7[\s_-]*day", fields):
+    return "Weekly"
+  if re.search(r"5[\s_-]*(?:h|hour)|five|session", fields):
+    return "5h"
+  return ""
+
+
+def extract_agy_limits(data: Any) -> list[dict[str, Any]] | None:
+  """Parse native command.data without inventing missing windows or deadlines."""
+  if not isinstance(data, dict) or "error" in data:
+    return None
+  for key in ("groups", "buckets"):
+    if data.get(key) is not None and not isinstance(data[key], list):
+      return None
+  groups = [g for g in data.get("groups") or [] if isinstance(g, dict)]
+  if not groups and data.get("buckets"):
+    groups = [{"displayName": "Gemini", "buckets": data["buckets"]}]
+  limits: list[dict[str, Any]] = []
+  for group in groups:
+    name = clean_text(group.get("displayName") or group.get("name"), 32)
+    lower = name.lower()
+    short = "Gemini" if "gemini" in lower else ("Claude/GPT" if "claude" in lower or "gpt" in lower else name or "3P")
+    buckets = group.get("buckets")
+    if not isinstance(buckets, list):
+      continue
+    rows: list[dict[str, Any]] = []
+    for bucket in buckets:
+      if not isinstance(bucket, dict) or bucket.get("disabled") is True:
+        continue
+      window = agy_window(bucket)
+      if not window:
+        continue
+      reset = parse_iso(bucket.get("resetTime") or bucket.get("reset_time"))
+      remaining = bucket.get("remainingFraction", bucket.get("remaining_fraction"))
+      amount = bucket.get("remainingAmount", bucket.get("remaining_amount"))
+      if remaining is None and amount is not None:
+        used = 1.0 if not isinstance(amount, bool) and amount in (0, "0") else None
+      elif remaining is None and reset:
+        used = 1.0
+      else:
+        used = used_fraction(remaining)
+      if used is not None:
+        rows.append({"label": f"{short} {window}", "percent": used, "resetsAt": reset})
+    rows.sort(key=lambda row: 0 if row["label"].endswith(" 5h") else 1)
+    limits.extend(rows)
+  return limits
+
+
+def agy_auth_required(output: str) -> bool:
+  text = output.lower()
+  return any(phrase in text for phrase in (
+    "authentication required", "login required", "sign-in required",
+    "sign in required", "please sign in", "please log in", "not signed in",
+    "not logged in", "unauthenticated", "sign in to continue",
+  ))
+
+
+def agy_usage(agy_bin: str, env: dict[str, str]) -> tuple[dict[str, Any] | None, str]:
+  """Run the CLI non-interactively; never expose its output to the caller."""
+  try:
+    with tempfile.TemporaryDirectory(prefix="omarchy-agy-") as no_browser:
+      (Path(no_browser) / "xdg-open").symlink_to("/usr/bin/true")
+      probe_env = {**env, "PATH": no_browser + os.pathsep + env.get("PATH", os.defpath), "BROWSER": "/usr/bin/true"}
+      proc = subprocess.run(
+        [agy_bin, "-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"],
+        cwd=no_browser, env=probe_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+      )
+  except subprocess.TimeoutExpired as err:
+    output = b" ".join(part if isinstance(part, bytes) else str(part or "").encode()
+                       for part in (err.stdout, err.stderr)).decode(errors="replace")
+    return None, "Waiting for auth" if agy_auth_required(output) else "Offline"
+  except (OSError, ValueError, subprocess.SubprocessError):
+    return None, "Unavailable"
+  if len(proc.stdout) > MAX_HTTP_BYTES or len(proc.stderr) > MAX_HTTP_BYTES:
+    return None, "Unavailable"
+  output = proc.stdout + "\n" + proc.stderr
+  if agy_auth_required(output):
+    return None, "Waiting for auth"
+  try:
+    payload = json.loads(proc.stdout)
+  except (ValueError, TypeError):
+    return None, "Unavailable"
+  if not isinstance(payload, dict):
+    return None, "Unavailable"
+  status = str(payload.get("status") or "").upper()
+  if proc.returncode != 0 or (status and status != "SUCCESS"):
+    error = str(payload.get("error") or "") + " " + str(payload.get("response") or "") + " " + proc.stderr
+    if agy_auth_required(error):
+      return None, "Waiting for auth"
+    if any(word in error.lower() for word in ("timeout", "timed out", "connection", "network", "unreachable", "dns")):
+      return None, "Offline"
+    return None, "Unavailable"
+  command = payload.get("command")
+  data = command.get("data") if isinstance(command, dict) else None
+  return (data, "") if isinstance(data, dict) else (None, "Unavailable")
 
 
 def collect_agy(
@@ -201,102 +269,52 @@ def collect_agy(
     "resetCreditExpiresAtMs": 0,
     "limits": [],
   }
-  token = agy_token(agy_dir, use_keyring=use_keyring)
-  if not token:
-    item["status"] = "Waiting for auth"
+  agy_bin = "/usr/bin/agy" if os.access("/usr/bin/agy", os.X_OK) else shutil.which("agy")
+  if not agy_bin:
+    item["status"] = "Unavailable"
     return item
 
-  try:
-    assist = http_post_json("loadCodeAssist", token)
-    item["tier"] = extract_tier(assist)
-    proj = assist.get("cloudaicompanionProject")
-    proj_id = proj.get("id") if isinstance(proj, dict) else proj
-    body = {"project": proj_id.strip()} if isinstance(proj_id, str) and proj_id.strip() else {}
-
-    limits: list[dict[str, Any]] = []
-    avail_3p_reset = ""
-
-    # 1. Live Gemini 5h quota from fetchAvailableModels
-    try:
-      avail = http_post_json("fetchAvailableModels", token, body)
-      models = avail.get("models") if isinstance(avail.get("models"), dict) else {}
-      gemini_used: float | None = None
-      gemini_reset = ""
-      for mid, info in models.items():
-        if not isinstance(info, dict):
-          continue
-        q = info.get("quotaInfo")
-        if not isinstance(q, dict):
-          continue
-        lid = str(mid).lower()
-        if lid.startswith("gemini"):
-          u = used_fraction(q.get("remainingFraction"))
-          if u is not None and (gemini_used is None or u > gemini_used):
-            gemini_used = u
-            gemini_reset = parse_iso(q.get("resetTime"))
-        elif (lid.startswith("claude") or lid.startswith("gpt")) and not avail_3p_reset:
-          avail_3p_reset = parse_iso(q.get("resetTime"))
-      if gemini_used is not None:
-        limits.append({
-          "label": "Gemini 5h",
-          "percent": gemini_used,
-          "resetsAt": gemini_reset,
-        })
-    except Exception:
-      pass
-
-    # 2. Group quotas (Claude/GPT 5h + Weekly, or Gemini weekly if present) from retrieveUserQuotaSummary
-    try:
-      summary = http_post_json("retrieveUserQuotaSummary", token, body)
-      groups = summary.get("groups") if isinstance(summary.get("groups"), list) else []
-      for group in groups:
-        if not isinstance(group, dict):
-          continue
-        gname = clean_text(group.get("displayName"), 32)
-        short = "Claude/GPT" if "claude" in gname.lower() else ("Gemini" if "gemini" in gname.lower() else (gname or "3P"))
-        buckets = group.get("buckets") if isinstance(group.get("buckets"), list) else []
-        group_weekly_reset = ""
-        for b in buckets:
-          if isinstance(b, dict) and "week" in str(b.get("window") or b.get("bucketId") or "").lower():
-            group_weekly_reset = parse_iso(b.get("resetTime") or b.get("reset_time"))
-            break
-        # Show 5h before Weekly for readability
-        ordered = sorted(
-          [b for b in buckets if isinstance(b, dict)],
-          key=lambda b: 0 if "5h" in str(b.get("window") or b.get("bucketId") or "").lower() else 1,
-        )
-        for b in ordered:
-          disabled = b.get("disabled") is True
-          u = used_fraction(b.get("remainingFraction", b.get("remaining_fraction")))
-          if u is None:
-            continue
-          win = str(b.get("window") or b.get("bucketId") or "").lower()
-          wlabel = "Weekly" if "week" in win else ("5h" if "5h" in win else "")
-          label = f"{short} {wlabel}".strip()
-          reset = parse_iso(b.get("resetTime") or b.get("reset_time"))
-          if disabled:
-            # When weekly limit is hit, Google marks 5h bucket disabled with remainingFraction=1;
-            # show 100% used until weekly reset so both 5h and Weekly remain visible.
-            u = 1.0
-            if not reset:
-              reset = group_weekly_reset or avail_3p_reset
-          elif not reset and short == "Claude/GPT" and wlabel == "5h" and u > 0 and avail_3p_reset:
-            reset = avail_3p_reset
-          limits.append({
-            "label": label,
-            "percent": u,
-            "resetsAt": reset,
-          })
-    except Exception:
-      pass
-
-    item["limits"] = limits[:6]
-    if not limits:
+  env = os.environ.copy()
+  if use_keyring:
+    cli_dir = agy_dir.expanduser().resolve()
+    env["AGY_DIR"] = str(cli_dir)
+    home = None
+  else:
+    home, cli_dir = agy_profile_paths(agy_dir)
+    # An extra entry must not point back at the primary profile.
+    if cli_dir.resolve() == AGY_DIR.expanduser().resolve():
       item["status"] = "Unavailable"
-  except urllib.error.HTTPError as err:
-    item["status"] = "Sign-in expired" if err.code in (401, 403) else f"HTTP {err.code}"
-  except Exception:
-    item["status"] = "Offline"
+      return item
+    env["HOME"] = str(home)
+    env["AGY_DIR"] = str(cli_dir)
+    env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/dev/null"
+
+  data: dict[str, Any] | None
+  status: str
+  # Arbitrarily located CLI directories need a temporary HOME layout; the
+  # symlink points at the existing profile rather than copying its credentials.
+  if home is not None and cli_dir == home:
+    try:
+      with tempfile.TemporaryDirectory(prefix="omarchy-agy-home-") as temp_home:
+        gemini = Path(temp_home) / ".gemini"
+        gemini.mkdir()
+        (gemini / "antigravity-cli").symlink_to(cli_dir, target_is_directory=True)
+        env["HOME"] = temp_home
+        data, status = agy_usage(agy_bin, env)
+    except OSError:
+      data, status = None, "Unavailable"
+  else:
+    data, status = agy_usage(agy_bin, env)
+
+  metadata = read_json_file(cli_dir / "antigravity-oauth-token")
+  item["tier"] = extract_tier(data or {}) or extract_tier(metadata)
+  if data is None:
+    item["status"] = status
+    return item
+  limits = extract_agy_limits(data)
+  item["limits"] = limits or []
+  if not limits:
+    item["status"] = "Unavailable"
   return item
 
 
@@ -325,45 +343,41 @@ def claude_tier_from_profile() -> str:
   return _claude_tier_from_str(str(acct.get("organizationType") or ""))
 
 
-def collect_claude_oauth_profile() -> dict[str, Any] | None:
-  """Fetch live Claude 5h/Weekly limits + resetsAt from a direct Claude Code OAuth profile
-  (e.g. ~/.config/claude-personal/.credentials.json when default ~/.claude uses a proxy)."""
-  cfg = read_json_file(CONFIG_PATH)
-  candidates: list[Path] = []
-  cfg_dir = cfg.get("claudeProfileDir")
-  if isinstance(cfg_dir, str) and cfg_dir.strip():
-    candidates.append(Path(os.path.expanduser(cfg_dir.strip())))
-  candidates.extend([
-    Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "claude-personal",
-    Path.home() / ".claude",
-  ])
+def dedicated_claude_home() -> Path | None:
+  configured = read_json_file(CONFIG_PATH).get("claudeProfileDir")
+  if isinstance(configured, str) and configured.strip():
+    return Path(configured.strip()).expanduser()
+  personal = CONFIG_PATH.parent.parent / "claude-personal"
+  return personal if (personal / ".credentials.json").is_file() else None
 
-  token = ""
-  tier = ""
-  seen: set[Path] = set()
-  for base in candidates:
-    try:
-      resolved = base.resolve()
-    except Exception:
-      continue
-    if resolved in seen:
-      continue
-    seen.add(resolved)
-    creds = read_json_file(resolved / ".credentials.json")
-    oauth = creds.get("claudeAiOauth")
-    if isinstance(oauth, dict) and isinstance(oauth.get("accessToken"), str) and oauth["accessToken"].strip():
-      token = oauth["accessToken"].strip()
-      tier = _claude_tier_from_str(str(oauth.get("rateLimitTier") or oauth.get("subscriptionType") or ""))
-      break
 
-  if not token:
-    return None
+def collect_claude_oauth_profile(profile: Path) -> dict[str, Any]:
+  """Read the limits of this login, not those of another Claude profile."""
+  item: dict[str, Any] = {
+    "id": "claude", "name": "Claude", "tier": "", "status": "Waiting for auth",
+    "resetCredits": 0, "resetCreditExpiresAtMs": 0, "limits": [],
+  }
+  oauth = read_json_file(profile / ".credentials.json").get("claudeAiOauth")
+  token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+  if not isinstance(token, str) or not token.strip():
+    return item
+  item["tier"] = _claude_tier_from_str(str(oauth.get("rateLimitTier") or oauth.get("subscriptionType") or ""))
+  now_ms = time.time_ns() // 1_000_000
+
+  def expired(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= now_ms
+
+  if expired(oauth.get("expiresAt")):
+    # The native CLI, not this widget, renews an accepted sign-in.
+    item["status"] = "Sign-in expired" if expired(oauth.get("refreshTokenExpiresAt")) else "Limits paused"
+    return item
+  item["status"] = "Unavailable"
 
   try:
     req = urllib.request.Request(
       "https://api.anthropic.com/api/oauth/usage",
       headers={
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {token.strip()}",
         "anthropic-beta": "oauth-2025-04-20",
         "Accept": "application/json",
         "User-Agent": "claude-code/2.1",
@@ -373,10 +387,10 @@ def collect_claude_oauth_profile() -> dict[str, Any] | None:
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
       raw = resp.read(MAX_HTTP_BYTES + 1)
       if len(raw) > MAX_HTTP_BYTES:
-        return None
+        return item
       data = json.loads(raw.decode("utf-8", errors="replace"))
     if not isinstance(data, dict):
-      return None
+      return item
 
     limits: list[dict[str, Any]] = []
     for key, label in (("five_hour", "5h"), ("seven_day", "Weekly")):
@@ -393,19 +407,12 @@ def collect_claude_oauth_profile() -> dict[str, Any] | None:
         "percent": round(max(0.0, min(1.0, float(val) / 100.0)), 4),
         "resetsAt": parse_iso(bucket.get("resets_at")),
       })
-    if not limits:
-      return None
-    return {
-      "id": "claude",
-      "name": "Claude",
-      "tier": tier or claude_tier_from_profile(),
-      "status": "",
-      "resetCredits": 0,
-      "resetCreditExpiresAtMs": 0,
-      "limits": limits,
-    }
-  except Exception:
-    return None
+    if limits:
+      item["limits"] = limits
+      item["status"] = ""
+  except (OSError, ValueError):
+    pass
+  return item
 
 
 def collect_claude_desktop_fallback() -> dict[str, Any] | None:
@@ -635,29 +642,31 @@ def main() -> int:
     print(json.dumps(res, ensure_ascii=False))
     return 0 if res.get("ok") else 1
 
+  claude_home = dedicated_claude_home()
   if args.refresh:
-    refresh_omarchy_collectors(["codex", "opencode", "claude"], force=False)
+    refresh_omarchy_collectors(["codex", "opencode"] + (["claude"] if claude_home is None else []), force=False)
 
   providers: list[dict[str, Any]] = [collect_agy()]
   for pid, pname, pdir in load_extra_agy_profiles():
     providers.append(collect_agy(profile_id=pid, display_name=pname, agy_dir=pdir, use_keyring=False))
 
-  claude = collect_omarchy_provider("claude", "Claude", always_show=False)
-  if claude and claude["limits"]:
-    claude["name"] = "Claude"
-    if not claude["tier"]:
-      claude["tier"] = claude_tier_from_profile()
-    providers.append(claude)
+  if claude_home is not None:
+    # A separate login must not inherit the default account's usage windows.
+    personal = collect_claude_oauth_profile(claude_home)
+    desktop = collect_claude_desktop_fallback() if not personal["limits"] else None
+    if desktop:
+      desktop.update(id="claude-desktop", name="Claude Desktop", tier="", status=personal["status"])
+    providers.append(desktop or personal)
   else:
-    oauth_claude = collect_claude_oauth_profile()
-    if oauth_claude is not None:
-      providers.append(oauth_claude)
+    claude = collect_omarchy_provider("claude", "Claude", always_show=False)
+    if claude and claude["limits"]:
+      claude["name"] = "Claude"
+      if not claude["tier"]:
+        claude["tier"] = claude_tier_from_profile()
+      providers.append(claude)
     else:
-      desktop = collect_claude_desktop_fallback()
-      if desktop is not None:
-        providers.append(desktop)
-      elif claude is not None:
-        providers.append(claude)
+      native = collect_claude_oauth_profile(Path.home() / ".claude")
+      providers.append(native if native["limits"] else collect_claude_desktop_fallback() or claude or native)
 
   for pid, name in (("codex", "Codex"), ("opencode", "OpenCode")):
     entry = collect_omarchy_provider(pid, name, always_show=False)
