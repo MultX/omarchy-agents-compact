@@ -3,6 +3,9 @@
 
 - Antigravity: asks the installed CLI for each profile's usage and reset times.
 - Claude: reads real reset times for the configured or personal OAuth profile.
+  When claude2's setup-token is in the keyring (it lacks the user:profile scope
+  that /api/oauth/usage needs), reads the unified rate-limit headers of a
+  one-token Haiku reply instead, at most once per CLAUDE_PROBE_TTL_MS.
   Claude Desktop history is labeled separately and never supplies deadlines.
 - Codex, OpenCode: reads ~/.local/state/omarchy/agents/usage/*.json
   (including reset timestamps and Codex resetCredits + earliest expiry).
@@ -24,6 +27,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -36,6 +40,10 @@ AGY_DIR = Path(os.environ.get("AGY_DIR") or (Path.home() / ".gemini" / "antigrav
 CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "omarchy" / "agents-compact.json"
 CLAUDE_DESKTOP_HISTORY = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "Claude" / "plan-usage-history.json"
 CLAUDE_PROFILE = Path.home() / ".claude.json"
+CLAUDE_PERSONAL = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "claude-personal"
+CLAUDE_PROBE_CACHE = USAGE_DIR / "claude-setup-token.json"
+CLAUDE_PROBE_TTL_MS = 600_000
+CLAUDE_PROBE_MODEL = "claude-haiku-5-5"
 
 
 def clean_text(value: Any, limit: int = 64) -> str:
@@ -332,8 +340,8 @@ def _claude_tier_from_str(raw: str) -> str:
   return ""
 
 
-def claude_tier_from_profile() -> str:
-  acct = read_json_file(CLAUDE_PROFILE).get("oauthAccount")
+def claude_tier_from_profile(profile: Path = CLAUDE_PROFILE) -> str:
+  acct = read_json_file(profile).get("oauthAccount")
   if not isinstance(acct, dict):
     return ""
   tier = str(acct.get("userRateLimitTier") or acct.get("organizationRateLimitTier") or "")
@@ -412,6 +420,107 @@ def collect_claude_oauth_profile(profile: Path) -> dict[str, Any]:
       item["status"] = ""
   except (OSError, ValueError):
     pass
+  return item
+
+
+def claude_setup_token() -> str:
+  """claude2's long-lived token (see ~/.local/bin/claude2); never logged or cached."""
+  try:
+    raw = subprocess.run(
+      ["secret-tool", "lookup", "service", "claude2", "account", "setup-token"],
+      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
+    ).stdout.strip()
+  except (OSError, subprocess.SubprocessError):
+    return ""
+  return raw if raw.startswith("sk-ant-oat") else ""
+
+
+def claude_header_limits(headers: Any) -> list[dict[str, Any]]:
+  limits: list[dict[str, Any]] = []
+  for key, label in (("5h", "5h"), ("7d", "Weekly")):
+    try:
+      used = float(headers.get(f"anthropic-ratelimit-unified-{key}-utilization") or "")
+    except ValueError:
+      continue
+    if not math.isfinite(used):
+      continue
+    reset = ""
+    try:
+      reset_s = int(headers.get(f"anthropic-ratelimit-unified-{key}-reset") or "")
+      reset = dt.datetime.fromtimestamp(reset_s, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError, OSError):
+      pass
+    limits.append({"label": label, "percent": round(max(0.0, min(1.0, used)), 4), "resetsAt": reset})
+  return limits
+
+
+def collect_claude_setup_token(profile: Path, token: str) -> dict[str, Any]:
+  """Read the 5h/Weekly windows from the rate-limit headers of a one-token reply.
+
+  The cache holds only percentages and deadlines; it is reused until it ages
+  past CLAUDE_PROBE_TTL_MS or one of its windows resets."""
+  item: dict[str, Any] = {
+    "id": "claude", "name": "Claude", "tier": claude_tier_from_profile(profile / ".claude.json"),
+    "status": "", "resetCredits": 0, "resetCreditExpiresAtMs": 0, "limits": [],
+  }
+  now_ms = time.time_ns() // 1_000_000
+  cached = read_json_file(CLAUDE_PROBE_CACHE)
+  cached_limits = cached.get("limits") if isinstance(cached.get("limits"), list) else []
+  fetched = cached.get("fetchedAtMs")
+  fresh = (
+    cached_limits and isinstance(fetched, int) and 0 <= now_ms - fetched < CLAUDE_PROBE_TTL_MS
+    and all(not lim.get("resetsAt") or iso_to_ms(str(lim["resetsAt"])) > now_ms
+            for lim in cached_limits if isinstance(lim, dict))
+  )
+  if fresh:
+    item["limits"] = cached_limits
+    return item
+
+  body = {
+    "model": CLAUDE_PROBE_MODEL, "max_tokens": 1,
+    "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+    "messages": [{"role": "user", "content": "hi"}],
+  }
+  req = urllib.request.Request(
+    "https://api.anthropic.com/v1/messages",
+    data=json.dumps(body).encode("utf-8"),
+    headers={
+      "Authorization": f"Bearer {token}",
+      "anthropic-beta": "oauth-2025-04-20",
+      "anthropic-version": "2023-06-01",
+      "Content-Type": "application/json",
+      "User-Agent": "claude-cli/2.1 (external, cli)",
+    },
+    method="POST",
+  )
+  headers: Any = None
+  try:
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+      headers = resp.headers
+      resp.read(MAX_HTTP_BYTES)
+  except urllib.error.HTTPError as err:
+    # A 429 at the limit still carries the windows; 401/403 mean the token is gone.
+    headers = err.headers
+    if err.code in (401, 403):
+      item["status"] = "Sign-in expired"
+  except (OSError, ValueError):
+    item["status"] = "Offline"
+
+  limits = claude_header_limits(headers) if headers is not None else []
+  if limits:
+    item.update(limits=limits, status="")
+    try:
+      USAGE_DIR.mkdir(parents=True, exist_ok=True)
+      tmp = CLAUDE_PROBE_CACHE.with_suffix(".tmp")
+      tmp.write_text(json.dumps({"fetchedAtMs": now_ms, "limits": limits}), encoding="utf-8")
+      os.replace(tmp, CLAUDE_PROBE_CACHE)
+    except OSError:
+      pass
+    return item
+  if not item["status"]:
+    item["status"] = "Unavailable"
+  # Show the last known windows, marked by the status line as not current.
+  item["limits"] = [lim for lim in cached_limits if isinstance(lim, dict)]
   return item
 
 
@@ -652,7 +761,11 @@ def main() -> int:
 
   if claude_home is not None:
     # A separate login must not inherit the default account's usage windows.
-    personal = collect_claude_oauth_profile(claude_home)
+    # The keyring setup-token belongs to claude2, which only runs claude-personal.
+    is_claude2 = os.path.abspath(claude_home) == os.path.abspath(CLAUDE_PERSONAL)
+    token = claude_setup_token() if is_claude2 else ""
+    personal = collect_claude_setup_token(claude_home, token) if token else collect_claude_oauth_profile(claude_home)
+    del token
     desktop = collect_claude_desktop_fallback() if not personal["limits"] else None
     if desktop:
       desktop.update(id="claude-desktop", name="Claude Desktop", tier="", status=personal["status"])
