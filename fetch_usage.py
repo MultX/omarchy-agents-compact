@@ -11,7 +11,7 @@
   (including reset timestamps and Codex resetCredits + earliest expiry).
 - --consume-codex-reset: redeems the earliest-expiring available Codex reset
   credit via `codex app-server` JSON-RPC (`account/rateLimitResetCredit/consume`).
-Never logs or emits tokens, emails, or secrets.
+Account emails are opt-in for the popup only. Never emit tokens or secrets.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ import os
 import re
 import select
 import shutil
+import sqlite3
+from contextlib import closing
 import subprocess
 import tempfile
 import time
@@ -267,6 +269,7 @@ def collect_agy(
   display_name: str = "Antigravity",
   agy_dir: Path = AGY_DIR,
   use_keyring: bool = True,
+  accounts: bool = False,
 ) -> dict[str, Any]:
   item: dict[str, Any] = {
     "id": profile_id,
@@ -315,6 +318,8 @@ def collect_agy(
     data, status = agy_usage(agy_bin, env)
 
   metadata = read_json_file(cli_dir / "antigravity-oauth-token")
+  if accounts:
+    item["account"] = account_email(metadata.get("id_token_email"))
   item["tier"] = extract_tier(data or {}) or extract_tier(metadata)
   if data is None:
     item["status"] = status
@@ -564,7 +569,7 @@ def collect_claude_desktop_fallback() -> dict[str, Any] | None:
   }
 
 
-def collect_omarchy_provider(agent_id: str, fallback_name: str, always_show: bool = False) -> dict[str, Any] | None:
+def collect_omarchy_provider(agent_id: str, fallback_name: str, always_show: bool = False, accounts: bool = False) -> dict[str, Any] | None:
   data = read_json_file(USAGE_DIR / f"{agent_id}.json")
   if not data and not always_show:
     return None
@@ -592,6 +597,7 @@ def collect_omarchy_provider(agent_id: str, fallback_name: str, always_show: boo
   return {
     "id": agent_id,
     "name": clean_text(data.get("name") or fallback_name, 28),
+    "account": account_email(data.get("accountName")) if accounts else "",
     "tier": clean_text(data.get("tierLabel"), 20),
     "status": status,
     "resetCredits": max(0, avail_resets),
@@ -733,9 +739,31 @@ def consume_codex_reset(dry_run: bool = False) -> dict[str, Any]:
     stderr_file.close()
 
 
+def account_email(value: Any) -> str:
+  if isinstance(value, str) and len(value) <= 254 and re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", value):
+    return clean_text(value, 254)
+  return ""
+
+
+def opencode_email() -> str:
+  home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+  db = home / "opencode/opencode.db"
+  try:
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as conn:
+      row = conn.execute("""
+        SELECT json_extract(value, '$.metadata.email') FROM credential
+        WHERE active = 1 AND integration_id IN ('opencode-go', 'opencode')
+        ORDER BY integration_id = 'opencode-go' DESC, time_updated DESC LIMIT 1
+      """).fetchone()
+  except (sqlite3.Error, ValueError):
+    return ""
+  return account_email(row[0]) if row else ""
+
+
 def main() -> int:
   parser = argparse.ArgumentParser()
   parser.add_argument("--refresh", action="store_true")
+  parser.add_argument("--panel", action="store_true")
   parser.add_argument("--consume-codex-reset", action="store_true")
   parser.add_argument("--dry-run-codex-reset", action="store_true")
   args = parser.parse_args()
@@ -755,20 +783,26 @@ def main() -> int:
   if args.refresh:
     refresh_omarchy_collectors(["codex", "opencode"] + (["claude"] if claude_home is None else []), force=False)
 
-  providers: list[dict[str, Any]] = [collect_agy()]
+  cfg = read_json_file(CONFIG_PATH)
+  accounts = args.panel and cfg.get("showAccounts") is True
+  providers: list[dict[str, Any]] = [collect_agy(display_name="agy" if accounts else "Antigravity", accounts=accounts)]
   for pid, pname, pdir in load_extra_agy_profiles():
-    providers.append(collect_agy(profile_id=pid, display_name=pname, agy_dir=pdir, use_keyring=False))
+    providers.append(collect_agy(profile_id=pid, display_name=pname, agy_dir=pdir, use_keyring=False, accounts=accounts))
 
   if claude_home is not None:
     # A separate login must not inherit the default account's usage windows.
-    # The keyring setup-token belongs to claude2, which only runs claude-personal.
-    is_claude2 = os.path.abspath(claude_home) == os.path.abspath(CLAUDE_PERSONAL)
-    token = claude_setup_token() if is_claude2 else ""
+    # The legacy keyring service name stays tied to the personal profile.
+    token = claude_setup_token() if claude_home.absolute() == CLAUDE_PERSONAL.absolute() else ""
     personal = collect_claude_setup_token(claude_home, token) if token else collect_claude_oauth_profile(claude_home)
     del token
     desktop = collect_claude_desktop_fallback() if not personal["limits"] else None
     if desktop:
       desktop.update(id="claude-desktop", name="Claude Desktop", tier="", status=personal["status"])
+    if accounts and not desktop:
+      personal["name"] = "claude"
+      profile = read_json_file(claude_home / ".claude.json", 4_194_304).get("oauthAccount")
+      if isinstance(profile, dict):
+        personal["account"] = account_email(profile.get("emailAddress"))
     providers.append(desktop or personal)
   else:
     claude = collect_omarchy_provider("claude", "Claude", always_show=False)
@@ -781,9 +815,18 @@ def main() -> int:
       native = collect_claude_oauth_profile(Path.home() / ".claude")
       providers.append(native if native["limits"] else collect_claude_desktop_fallback() or claude or native)
 
+  if args.panel and cfg.get("magpieCommand") == "claude2":
+    settings = read_json_file(Path.home() / ".claude/settings.json")
+    env = settings.get("env")
+    if isinstance(env, dict) and env.get("ANTHROPIC_BASE_URL") and env.get("ANTHROPIC_AUTH_TOKEN"):
+      providers.append({"id": "magpie", "name": "claude2", "account": "Magpie",
+                        "tier": clean_text(settings.get("model"), 36), "limits": []})
+
   for pid, name in (("codex", "Codex"), ("opencode", "OpenCode")):
-    entry = collect_omarchy_provider(pid, name, always_show=False)
+    entry = collect_omarchy_provider(pid, name, always_show=False, accounts=accounts)
     if entry is not None:
+      if accounts and pid == "opencode" and not entry["account"]:
+        entry["account"] = opencode_email()
       providers.append(entry)
 
   for prov in providers:

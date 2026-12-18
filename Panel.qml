@@ -40,7 +40,7 @@ Panel {
     if (fetchProcess.running) return
     root.loading = true
     root.loadError = false
-    const args = ["/usr/bin/python3", "-IB", helperPath()]
+    const args = ["/usr/bin/python3", "-IB", helperPath(), "--panel"]
     if (force) args.push("--refresh")
     fetchProcess.command = args
     fetchProcess.running = true
@@ -279,7 +279,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Commons.Style.space(356))
+    contentWidth: panel.fittedContentWidth(Commons.Style.space(414))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
@@ -398,6 +398,8 @@ Panel {
               Text {
                 id: nameText
                 anchors.left: parent.left
+                width: Math.min(implicitWidth, Math.max(0, parent.width - tierText.width - Commons.Style.space(12)))
+                elide: Text.ElideRight
                 textFormat: Text.PlainText
                 text: String(modelData.name || modelData.id || "")
                 color: root.ink
@@ -407,8 +409,24 @@ Panel {
               }
 
               Text {
+                anchors.left: nameText.right
+                anchors.right: tierText.left
+                anchors.margins: Commons.Style.space(6)
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: String(modelData.account || "")
+                color: root.dim
+                elide: Text.ElideMiddle
+                font.family: root.panelFont
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              Text {
+                id: tierText
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, parent.width * 0.46)
+                elide: Text.ElideRight
                 textFormat: Text.PlainText
                 text: String(modelData.tier || "")
                 color: root.dim

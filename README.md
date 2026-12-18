@@ -26,5 +26,6 @@ Then replace `"omarchy.agents"` with `"mtx.agents"` in `~/.config/omarchy/shell.
 
 ## Privacy & safety
 
-- Reads existing local credentials/usage files only; never writes credentials, decrypts browser cookies, or logs tokens/emails.
+- Set `"showAccounts": true` in `~/.config/omarchy/agents-compact.json` to show local profile emails in the popup (`--panel` only). They will be visible when sharing your screen. Normal CLI output omits them.
+- Optional `"magpieCommand": "claude2"` shows a separate gateway row with its configured model, not the personal subscription's limits.
 - All dynamic strings are rendered with `Text.PlainText` and stripped of control/bidi characters.
